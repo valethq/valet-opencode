@@ -1,0 +1,203 @@
+import type { AgentEvent, AgentSession, Logger, ModelContent, ModelOptions } from "@valethq/sdk";
+import type { AcpClient } from "./acp";
+import { currentValue, effortValue, optionValues, resolveModel } from "./models";
+import { drainState, mapStop, mapUpdate, newUpdateState } from "./events";
+
+export interface SessionInit {
+  client: AcpClient;
+  id: string;
+  cwd: string;
+  model: string;
+  effort?: string;
+  /** opencode agent to switch to, or empty to keep its default. */
+  agent: string;
+  configOptions: unknown;
+  reseeded: boolean;
+  /** ACP MCP servers the session was opened with; reattaching after a child restart passes them again. */
+  mcpServers: Record<string, unknown>[];
+  log: Logger;
+  /** What close() tells opencode: `session/close` keeps the saved session, `session/delete` removes it. */
+  disposal: "session/close" | "session/delete";
+  blobPath(id: string): string;
+  onClose(): void;
+}
+
+type Block = { type: "text"; text: string } | { type: "image"; mimeType: string; data: string };
+
+export class OpencodeSession implements AgentSession {
+  readonly reseeded: boolean;
+  private generation: number;
+  private lastUsed?: number;
+  private effort?: string;
+
+  constructor(private init: SessionInit) {
+    this.reseeded = init.reseeded;
+    this.generation = init.client.generation;
+    this.effort = init.effort;
+  }
+
+  get options(): unknown {
+    return this.init.configOptions;
+  }
+
+  get resumeId(): string {
+    return this.init.id;
+  }
+
+  async configure(): Promise<void> {
+    const { agent, model } = this.init;
+    if (agent && optionValues(this.init.configOptions, "mode").includes(agent))
+      await this.setOption("mode", agent);
+    if (model) await this.applyModel(model, { effort: this.effort });
+  }
+
+  private async setOption(configId: string, value: string): Promise<void> {
+    const r = await this.init.client.request("session/set_config_option", {
+      sessionId: this.init.id,
+      configId,
+      value,
+    });
+    if (r.configOptions) this.init.configOptions = r.configOptions;
+  }
+
+  private async applyModel(id: string, options: ModelOptions): Promise<void> {
+    const resolved = resolveModel(id, optionValues(this.init.configOptions, "model")) ?? id;
+    if (currentValue(this.init.configOptions, "model") !== resolved) {
+      try {
+        await this.setOption("model", resolved);
+      } catch {
+        throw new Error(`model "${id}" is not available in opencode acp`);
+      }
+    }
+    // The effort choices belong to the model just set, so they are read after it.
+    const effort = effortValue(options, optionValues(this.init.configOptions, "effort"));
+    if (effort !== undefined && currentValue(this.init.configOptions, "effort") !== effort)
+      await this.setOption("effort", effort);
+  }
+
+  private async ready(): Promise<void> {
+    const { client, id, cwd } = this.init;
+    await client.ensure();
+    if (this.generation === client.generation) return;
+    this.init.configOptions =
+      (await client.resumeSession(id, cwd, this.init.mcpServers)).configOptions ?? this.init.configOptions;
+    this.generation = client.generation;
+    await this.configure();
+  }
+
+  async setModel(model: string, options: ModelOptions): Promise<void> {
+    await this.ready();
+    this.effort = options.effort;
+    await this.applyModel(model, options);
+    this.init.model = model;
+  }
+
+  async close(): Promise<void> {
+    this.init.client.unlisten(this.init.id);
+    this.init.client.unguard(this.init.id);
+    this.init.onClose();
+    if (this.generation === this.init.client.generation)
+      await this.init.client.release(this.init.id, this.init.disposal);
+  }
+
+  private async promptBlocks(input: { content: ModelContent[]; preamble?: string }): Promise<Block[]> {
+    const head = input.preamble?.split(/\n(?=## )/) ?? [];
+    const content = await Promise.all(input.content.map((c) => this.contentBlock(c)));
+    return [
+      ...head.filter((t) => !!t).map((text): Block => ({ type: "text", text })),
+      ...content.filter((b): b is Block => b !== undefined),
+    ];
+  }
+
+  private async contentBlock(c: ModelContent): Promise<Block | undefined> {
+    if (c.type === "text") return { type: "text", text: c.text };
+    if (c.type !== "image") return undefined;
+    if (!this.init.client.imageSupported) {
+      return { type: "text", text: "[image not sent: opencode does not accept images]" };
+    }
+    const bytes = await Bun.file(this.init.blobPath(c.blobId)).bytes();
+    return { type: "image", mimeType: c.mime, data: Buffer.from(bytes).toString("base64") };
+  }
+
+  async *prompt(
+    input: { content: ModelContent[]; preamble?: string },
+    signal: AbortSignal,
+  ): AsyncIterable<AgentEvent> {
+    let blocks: Block[];
+    try {
+      await this.ready();
+      blocks = await this.promptBlocks(input);
+    } catch (e) {
+      yield { type: "finish", reason: "error", error: (e as Error).message };
+      return;
+    }
+    yield* this.turn(blocks, signal);
+  }
+
+  /** `/compact` is one of opencode's built-in commands, so it goes through the same session/prompt. */
+  async *compact(instructions: string | undefined, signal: AbortSignal): AsyncIterable<AgentEvent> {
+    try {
+      await this.ready();
+    } catch (e) {
+      yield { type: "finish", reason: "error", error: (e as Error).message };
+      return;
+    }
+    yield* this.turn(
+      [{ type: "text", text: instructions ? `/compact ${instructions}` : "/compact" }],
+      signal,
+    );
+  }
+
+  private async *turn(blocks: Block[], signal: AbortSignal): AsyncIterable<AgentEvent> {
+    const { client, id } = this.init;
+    const state = newUpdateState(this.init.log, this.lastUsed);
+    const queue: AgentEvent[] = [];
+    let wake: (() => void) | undefined;
+    let done = false;
+    const push = (e: AgentEvent) => {
+      queue.push(e);
+      wake?.();
+    };
+    client.listen(id, (u) => {
+      for (const e of mapUpdate(u, state)) push(e);
+    });
+    const cancel = () => client.notify("session/cancel", { sessionId: id });
+    signal.addEventListener("abort", cancel);
+    client
+      .request("session/prompt", { sessionId: id, prompt: blocks })
+      .then(
+        (r) => {
+          const usage = (r.usage ?? {}) as Record<string, number>;
+          push({
+            type: "usage",
+            contextTokens: state.contextTokens,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+          });
+          for (const e of drainState(state)) push(e);
+          push({ type: "finish", ...mapStop(r.stopReason) });
+        },
+        (e: Error) => {
+          for (const ev of drainState(state)) push(ev);
+          push({ type: "finish", reason: "error", error: e.message });
+        },
+      )
+      .finally(() => {
+        done = true;
+        wake?.();
+      });
+    if (signal.aborted) cancel();
+    try {
+      while (true) {
+        const next = queue.shift();
+        if (next) yield next;
+        else if (done) return;
+        else await new Promise<void>((r) => (wake = r));
+      }
+    } finally {
+      this.lastUsed = state.contextTokens;
+      signal.removeEventListener("abort", cancel);
+      client.unlisten(id);
+    }
+  }
+}

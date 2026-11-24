@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "id": "valet-opencode",
+  "name": "OpenCode",
+  "version": "0.1.0",
+  "description": "inference@1 agent provider opencode over opencode acp.",
+  "valet": "^0.1.0",
+  "main": "./src/index.ts",
+  "provides": ["inference@1", "settings@2"],
+  "optionalRequires": ["transport@1"],
+  "settings": {
+    "sections": {
+      "inference": {
+        "icon": "opencode",
+        "subsections": [
+          {
+            "id": "behaviour",
+            "label": "Behaviour",
+            "items": [
+              {
+                "id": "agent",
+                "label": "Agent",
+                "summary": "opencode agent a new session starts in, e.g. build or plan. Empty keeps opencode's own default.",
+                "input": {
+                  "type": "string",
+                  "placeholder": "build"
+                }
+              },
+              {
+                "id": "utilityModel",
+                "label": "Utility model",
+                "summary": "Model and effort for small side jobs such as naming sessions. No model turns them off.",
+                "input": {
+                  "type": "group",
+                  "layout": "row",
+                  "inputs": [
+                    {
+                      "id": "model",
+                      "type": "ref",
+                      "label": "Model",
+                      "placeholder": "Off",
+                      "options": {
+                        "from": "models"
+                      }
+                    },
+                    {
+                      "id": "effort",
+                      "type": "select",
+                      "label": "Effort",
+                      "options": {
+                        "from": "efforts",
+                        "args": {
+                          "model": {
+                            "$": "utilityModel.model"
+                          }
+                        }
+                      },
+                      "when": {
+                        "set": "utilityModel.model"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "id": "tools",
+            "label": "Tools",
+            "items": [
+              {
+                "id": "gateTools",
+                "label": "Gate tools through valet",
+                "summary": "Starts opencode with every tool set to ask, so valet's tool.call gate decides each call. Needs a valet restart.",
+                "input": {
+                  "type": "bool",
+                  "default": true
+                },
+                "apply": "restart"
+              },
+              {
+                "id": "denyKinds",
+                "label": "Denied ACP kinds",
+                "summary": "ACP tool kinds opencode may never run when it asks permission, e.g. execute. Needs a valet restart.",
+                "input": {
+                  "type": "tags"
+                },
+                "advanced": true,
+                "apply": "restart"
+              }
+            ]
+          },
+          {
+            "id": "runtime",
+            "label": "Runtime",
+            "items": [
+              {
+                "id": "command",
+                "label": "ACP command",
+                "summary": "Command used to start the opencode ACP child. Default: opencode acp. Needs a valet restart.",
+                "input": {
+                  "type": "tags"
+                },
+                "advanced": true,
+                "apply": "restart"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
