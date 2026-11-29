@@ -8,6 +8,7 @@ import {
 import { AcpClient } from "./acp";
 import { type OpencodeConfig, spawnCommand } from "./config";
 import { modelLister, optionList } from "./models";
+import { createQuestions } from "./questions";
 import { OpencodeSession } from "./session";
 import { agent, gateTools } from "./settings";
 import { createUtility } from "./utility";
@@ -30,6 +31,7 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
   provider: AgentProvider;
   dispose(): void;
 } {
+  const questions = createQuestions(ctx);
   const cfg = () => ctx.config ?? {};
   const client = new AcpClient({
     command: spawnCommand(cfg()),
@@ -94,6 +96,7 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
         id = String(r.sessionId);
         configOptions = r.configOptions;
       }
+      const remoteId = id;
       const oc: OpencodeSession = new OpencodeSession({
         client,
         id,
@@ -108,12 +111,14 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
         disposal: "session/close",
         blobPath: (blobId) => ctx.store.blobs.path(blobId),
         onClose: () => {
+          client.unelicit(remoteId);
           sessions.delete(oc);
           tools.revoke(opts.sessionId);
         },
       });
       await oc.configure();
       sessions.add(oc);
+      client.elicit(remoteId, (params, signal) => questions.ask(opts.sessionId, params, signal));
       client.guard(id, async (toolCall) => {
         const name = String(toolCall.name ?? toolCall.kind ?? "tool");
         const verdict = await opts.tools.authorize(name, toolCall.rawInput ?? {}, {
@@ -125,5 +130,11 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
       return oc;
     },
   };
-  return { provider, dispose: () => client.dispose() };
+  return {
+    provider,
+    dispose() {
+      questions.dispose();
+      client.dispose();
+    },
+  };
 }

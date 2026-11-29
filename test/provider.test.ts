@@ -89,7 +89,8 @@ test("open, prompt maps events, setModel", async () => {
     ["effort", "medium"],
     ["effort", "default"],
   ]);
-  await expect(s.setModel?.("nope", {})).rejects.toThrow('model "nope" is not available in opencode acp');
+  const modelError = await s.setModel?.("nope", {}).catch((e: Error) => e.message);
+  expect(modelError).toBe('model "nope" is not available in opencode acp');
   await s.close();
 });
 
@@ -254,9 +255,10 @@ test("rpc errors carry data", async () => {
   });
   disposers.push(async () => client.dispose());
   const { sessionId } = await client.request("session/new", { cwd: "/tmp", mcpServers: [] });
-  await expect(
-    client.request("session/set_config_option", { sessionId, configId: "model", value: "x" }),
-  ).rejects.toThrow("Invalid params: model not found: x");
+  const message = await client
+    .request("session/set_config_option", { sessionId, configId: "model", value: "x" })
+    .catch((e: Error) => e.message);
+  expect(message).toBe("Invalid params: model not found: x");
 });
 
 test("spawn settings are refused before the save", async () => {
@@ -333,7 +335,7 @@ test("the provider names the opencode logo for UIs", () => {
 test("gating starts opencode with every tool set to ask, keeping any inline rules", () => {
   expect(childEnv({ A: "1" }, false)).toEqual({ A: "1" });
   expect(JSON.parse(childEnv({}, true).OPENCODE_CONFIG_CONTENT as string)).toEqual({
-    permission: { "*": "ask" },
+    permission: { "*": "ask", subagent: "deny" },
   });
   const kept = childEnv(
     { OPENCODE_CONFIG_CONTENT: JSON.stringify({ model: "x/y", permission: { bash: "deny" } }) },
@@ -341,9 +343,23 @@ test("gating starts opencode with every tool set to ask, keeping any inline rule
   );
   expect(JSON.parse(kept.OPENCODE_CONFIG_CONTENT as string)).toEqual({
     model: "x/y",
-    permission: { "*": "ask", bash: "deny" },
+    permission: { "*": "ask", subagent: "deny", bash: "deny" },
   });
   expect(childEnv({ OPENCODE_CONFIG_CONTENT: "{broken" }, true).OPENCODE_CONFIG_CONTENT).toContain(
     '"*":"ask"',
   );
+});
+
+test("Valet delegation keeps explicit OpenCode permission rules", () => {
+  const config = (permission: unknown) =>
+    JSON.parse(
+      childEnv({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission }) }, true)
+        .OPENCODE_CONFIG_CONTENT as string,
+    ).permission;
+  expect(config("deny")).toEqual({ "*": "deny", subagent: "deny" });
+  expect(config({ subagent: { explore: "allow" }, write: "deny" })).toEqual({
+    "*": "ask",
+    subagent: { explore: "allow" },
+    write: "deny",
+  });
 });

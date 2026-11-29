@@ -54,6 +54,7 @@ export function fakeCtx(config: OpencodeConfig, blobs: Record<string, string> = 
       },
     },
     store: {
+      partTypes: { define: noop },
       sessions: {
         get: () => ({ projectId: "p1" }),
         setProviderState: (id: string, provider: string, s: unknown) => {

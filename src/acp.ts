@@ -3,6 +3,7 @@ import type { Logger } from "@valethq/sdk";
 export type Obj = Record<string, unknown>;
 /** Returns a denial reason to refuse a permission request, or undefined to let the normal rules decide. */
 export type Guard = (toolCall: Obj) => Promise<string | undefined>;
+export type Elicit = (params: Obj, signal: AbortSignal) => Promise<Obj>;
 type Pending = { resolve(v: Obj): void; reject(e: Error): void };
 type Proc = Bun.Subprocess<"pipe", "pipe", "ignore">;
 
@@ -22,10 +23,19 @@ export function childEnv(base: NodeJS.ProcessEnv, gate: boolean): NodeJS.Process
     inline = JSON.parse(base.OPENCODE_CONFIG_CONTENT ?? "{}") as Obj;
   } catch {}
   const permission = inline.permission;
-  const rules = typeof permission === "object" && permission !== null ? (permission as Obj) : {};
+  const rules =
+    permission === "allow" || permission === "ask" || permission === "deny"
+      ? { "*": permission }
+      : typeof permission === "object" && permission !== null
+        ? (permission as Obj)
+        : {};
   return {
     ...base,
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inline, permission: { "*": "ask", ...rules } }),
+    // A native background child can outlive its Valet run. Delegate through the session's MCP tool.
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      ...inline,
+      permission: { "*": "ask", subagent: "deny", ...rules },
+    }),
   };
 }
 
@@ -37,8 +47,10 @@ export class AcpClient {
   private ready?: Promise<void>;
   private nextId = 1;
   private pending = new Map<number, Pending>();
-  private listeners = new Map<string, (update: Obj) => void>();
+  private listeners = new Map<string, { update: (value: Obj) => void; cancelled: boolean }>();
   private guards = new Map<string, Guard>();
+  private forms = new Map<string, Elicit>();
+  private questions = new Map<string | number, { sessionId: string; controller: AbortController }>();
   private delay = MIN_DELAY;
   private retryAt = 0;
   private startedAt = 0;
@@ -51,11 +63,27 @@ export class AcpClient {
   constructor(private opts: AcpOptions) {}
 
   listen(sessionId: string, fn: (update: Obj) => void): void {
-    this.listeners.set(sessionId, fn);
+    this.listeners.set(sessionId, { update: fn, cancelled: false });
   }
 
   unlisten(sessionId: string): void {
     this.listeners.delete(sessionId);
+    this.cancelQuestions(sessionId);
+  }
+
+  elicit(sessionId: string, handler: Elicit): void {
+    this.forms.set(sessionId, handler);
+  }
+
+  unelicit(sessionId: string): void {
+    this.forms.delete(sessionId);
+    this.cancelQuestions(sessionId);
+  }
+
+  private cancelQuestions(sessionId?: string): void {
+    for (const q of this.questions.values()) {
+      if (sessionId === undefined || q.sessionId === sessionId) q.controller.abort();
+    }
   }
 
   /** Asked before each permission request for the session. Resolves to a denial reason, or undefined to allow. */
@@ -86,6 +114,11 @@ export class AcpClient {
   }
 
   notify(method: string, params: Obj): void {
+    if (method === "session/cancel" && typeof params.sessionId === "string") {
+      const listener = this.listeners.get(params.sessionId);
+      if (listener) listener.cancelled = true;
+      this.cancelQuestions(params.sessionId);
+    }
     this.write({ jsonrpc: "2.0", method, params });
   }
 
@@ -126,7 +159,11 @@ export class AcpClient {
     void proc.exited.then((code) => this.onExit(proc, code));
     const init = await this.send("initialize", {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        elicitation: { form: {} },
+      },
     });
     const caps = init.agentCapabilities as Obj | undefined;
     this.loadSupported = caps?.loadSession === true;
@@ -151,6 +188,7 @@ export class AcpClient {
   }
 
   private failAll(err: Error): void {
+    this.cancelQuestions();
     const pending = [...this.pending.values()];
     this.pending.clear();
     for (const p of pending) p.reject(err);
@@ -185,7 +223,7 @@ export class AcpClient {
         for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
           const line = buf.slice(0, i).trim();
           buf = buf.slice(i + 1);
-          if (line) this.dispatch(line);
+          if (line && this.proc === proc && !this.disposed) this.dispatch(line);
         }
       }
     } catch (e) {
@@ -218,19 +256,51 @@ export class AcpClient {
   }
 
   private onNotification(method: string, params: Obj): void {
+    if (method === "$/cancel_request") {
+      const id = params.requestId;
+      if (typeof id === "number" || typeof id === "string") this.questions.get(id)?.controller.abort();
+      return;
+    }
     if (method !== "session/update") return;
-    this.listeners.get(String(params.sessionId))?.((params.update ?? {}) as Obj);
+    this.listeners.get(String(params.sessionId))?.update((params.update ?? {}) as Obj);
   }
 
   private onRequest(id: number | string, method: string, params: Obj): void {
-    const reply = (body: Obj) => this.write({ jsonrpc: "2.0", id, ...body });
-    if (method !== "session/request_permission") {
-      reply({ error: { code: -32601, message: `method not found: ${method}` } });
+    const proc = this.proc;
+    const reply = (body: Obj) => {
+      if (this.proc !== proc || this.disposed) return;
+      try {
+        this.write({ jsonrpc: "2.0", id, ...body });
+      } catch (cause) {
+        this.opts.log.warn("could not send ACP client response", { method, error: String(cause) });
+      }
+    };
+    const error = (cause: unknown) => reply({ error: { code: -32603, message: String(cause) } });
+    if (method === "elicitation/create") {
+      void this.ask(id, params).then((result) => reply({ result }), error);
+    } else if (method === "session/request_permission") {
+      void this.decide(params).then((outcome) => reply({ result: { outcome } }), error);
     } else {
-      this.decide(params).then(
-        (outcome) => reply({ result: { outcome } }),
-        (error: unknown) => reply({ error: { code: -32603, message: String(error) } }),
-      );
+      reply({ error: { code: -32601, message: `method not found: ${method}` } });
+    }
+  }
+
+  private async ask(id: number | string, params: Obj): Promise<Obj> {
+    const sessionId = params.sessionId;
+    if (params.mode !== "form" || typeof sessionId !== "string") return { action: "cancel" };
+    const handler = this.forms.get(sessionId);
+    const turn = this.listeners.get(sessionId);
+    if (!handler || !turn || turn.cancelled) return { action: "cancel" };
+    if (this.questions.has(id)) throw new Error("duplicate ACP request id");
+    const controller = new AbortController();
+    const cancelled = new Promise<Obj>((resolve) => {
+      controller.signal.addEventListener("abort", () => resolve({ action: "cancel" }), { once: true });
+    });
+    this.questions.set(id, { sessionId, controller });
+    try {
+      return await Promise.race([cancelled, handler(params, controller.signal)]);
+    } finally {
+      this.questions.delete(id);
     }
   }
 

@@ -50,6 +50,31 @@ async function prompt(id: unknown, p: Msg) {
   const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
   out({ jsonrpc: "2.0", method: "_opencode/noise", params: {} });
   if (input.includes("crash")) process.exit(1);
+  const ask = p.prompt.find((block: Msg) => block.text?.startsWith("ask:"))?.text;
+  if (ask) {
+    const rid = reqId++;
+    const mode = ask.slice(4);
+    out({
+      jsonrpc: "2.0",
+      id: rid,
+      method: "elicitation/create",
+      params: {
+        mode: mode === "url" ? "url" : "form",
+        sessionId: mode === "other" ? "unknown" : sid,
+        message: "Location",
+        requestedSchema: {
+          type: "object",
+          properties: { q0: { type: "string", oneOf: [{ const: "City", title: "City" }] } },
+          required: [],
+        },
+      },
+    });
+    if (mode === "withdraw") out({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: rid } });
+    const answer = await new Promise<Msg>((r) => permWaiters.set(rid, r));
+    permWaiters.delete(rid);
+    if (mode === "journey") text(sid, "agent_message_chunk", JSON.stringify(answer.result));
+    return reply(id, { stopReason: "end_turn", answer: answer.result });
+  }
   if (input.includes("slow")) {
     text(sid, "agent_message_chunk", "working");
     await new Promise<void>((r) => waiters.set(sid, r));
