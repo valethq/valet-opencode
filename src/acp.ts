@@ -1,8 +1,10 @@
-import type { Logger } from "@valethq/sdk";
+import type { AgentInteractionResponse, Logger } from "@valethq/sdk";
 
 export type Obj = Record<string, unknown>;
 /** Returns a denial reason to refuse a permission request, or undefined to let the normal rules decide. */
 export type Guard = (toolCall: Obj) => Promise<string | undefined>;
+/** Asks the user through the session turn stream; unresolved when no turn can render the request. */
+export type PermissionAsker = (params: Obj) => Promise<AgentInteractionResponse>;
 type Pending = { resolve(v: Obj): void; reject(e: Error): void };
 type Proc = Bun.Subprocess<"pipe", "pipe", "ignore">;
 
@@ -39,6 +41,7 @@ export class AcpClient {
   private pending = new Map<number, Pending>();
   private listeners = new Map<string, (update: Obj) => void>();
   private guards = new Map<string, Guard>();
+  private askers = new Map<string, PermissionAsker>();
   private delay = MIN_DELAY;
   private retryAt = 0;
   private startedAt = 0;
@@ -65,6 +68,14 @@ export class AcpClient {
 
   unguard(sessionId: string): void {
     this.guards.delete(sessionId);
+  }
+
+  asker(sessionId: string, fn: PermissionAsker): void {
+    this.askers.set(sessionId, fn);
+  }
+
+  unask(sessionId: string): void {
+    this.askers.delete(sessionId);
   }
 
   async request(method: string, params: Obj): Promise<Obj> {
@@ -242,11 +253,16 @@ export class AcpClient {
     if (denial !== undefined) this.opts.log.info("opencode tool call denied by policy", { reason: denial });
     const deny = denial !== undefined || (typeof kind === "string" && this.opts.denyKinds.includes(kind));
     const options = (params.options ?? []) as { optionId: string; kind: string }[];
-    const wanted = deny ? ["reject_once", "reject_always"] : ["allow_once", "allow_always"];
-    for (const k of wanted) {
-      const o = options.find((x) => x.kind === k);
-      if (o) return { outcome: "selected", optionId: o.optionId };
+    if (deny) {
+      for (const k of ["reject_once", "reject_always"]) {
+        const o = options.find((x) => x.kind === k);
+        if (o) return { outcome: "selected", optionId: o.optionId };
+      }
+      return { outcome: "cancelled" };
     }
+    const response = await this.askers.get(String(params.sessionId ?? ""))?.(params);
+    if (response?.type === "option" && options.some((o) => o.optionId === response.optionId))
+      return { outcome: "selected", optionId: response.optionId };
     return { outcome: "cancelled" };
   }
 }
