@@ -177,6 +177,25 @@ test("process exit fails the prompt, then the session is resumed in the restarte
   expect(calls(logFile).filter((x) => x.method === "session/resume")).toHaveLength(1);
 }, 15_000);
 
+test("a session lost with its child is replaced, stored, and the next turn sends valet's reseed", async () => {
+  const { open, logFile, state } = setup();
+  const s = await open();
+  const before = s.resumeId;
+  await collect(s.prompt({ ...input("ping"), preamble: "persona" }, stop()));
+  const crashed = await collect(s.prompt(input("crash and forget"), stop()));
+  expect(crashed.at(-1)).toMatchObject({ type: "finish", reason: "error" });
+  const reseed = async () => input("ping, with history").content;
+  const events = await collect(s.prompt({ ...input("hello"), reseed }, stop()));
+  expect(events.at(-1)).toEqual({ type: "finish", reason: "stop" });
+  expect(s.resumeId).not.toBe(before);
+  expect(state["s1:opencode"]).toEqual({ resumeId: s.resumeId });
+  const prompts = calls(logFile).filter((x) => x.method === "session/prompt");
+  expect(((prompts.at(-1)?.params.prompt ?? []) as { text: string }[]).map((b) => b.text)).toEqual([
+    "persona",
+    "ping, with history",
+  ]);
+}, 15_000);
+
 test("a failed tool call ends as an error", async () => {
   const s = await setup().open();
   const events = await collect(s.prompt(input("fail"), stop()));

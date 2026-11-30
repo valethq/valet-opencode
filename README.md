@@ -6,7 +6,7 @@ A [valet](https://github.com/valethq/valet-core) plugin. Imports `@valethq/sdk` 
 
 ## How it works
 
-- One long-lived `opencode acp` child serves every session. `open()` creates a session (`session/new`) or reattaches one (`session/resume`, which does not replay history); the remote id is stored as `resumeId`. A resume that fails reseeds with a fresh session so the caller sends the preamble.
+- One long-lived `opencode acp` child serves every session. `open()` creates a session (`session/new`) or reattaches one (`session/resume`, which does not replay history); the remote id is stored as `resumeId`. A resume that fails reseeds with a fresh session so the caller sends the preamble. If a restarted child can no longer resume the session, a fresh session replaces it, its id is stored, and the next turn sends valet's `reseed` content with the cached preamble.
 - Models are ACP's `model` option, listed as `provider/model`. Effort is the separate `effort` option, which opencode offers only for models with variants. Valet's unset effort maps to opencode's `default`. `listModels` merges ACP's list with `opencode api GET /api/model` for display names, context windows and image support, and falls back to defaults when that call fails.
 - Abort calls `session/cancel`; the child stays up for the next turn. `compact()` sends `/compact`; opencode reports it as a `session_info_update` marker.
 - Subagent (child session) updates are dropped from the reply text. Their tool calls still show.

@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 const logFile = process.argv[process.argv.indexOf("--log") + 1];
 // biome-ignore lint/suspicious/noExplicitAny: loose JSON in a test fixture
@@ -42,6 +42,7 @@ const update = (sessionId: string, u: object) =>
 const text = (sessionId: string, kind: string, t: string) =>
   update(sessionId, { sessionUpdate: kind, content: { type: "text", text: t } });
 const log = (m: Msg) => logFile && appendFileSync(logFile, `${JSON.stringify(m)}\n`);
+const lost = () => (existsSync(`${logFile}.lost`) ? readFileSync(`${logFile}.lost`, "utf8").split("\n") : []);
 const content = (t: string) => [{ type: "content", content: { type: "text", text: t } }];
 
 async function prompt(id: unknown, p: Msg) {
@@ -49,7 +50,11 @@ async function prompt(id: unknown, p: Msg) {
   const input = p.prompt.map((b: Msg) => b.text).join(" ");
   const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
   out({ jsonrpc: "2.0", method: "_opencode/noise", params: {} });
-  if (input.includes("crash")) process.exit(1);
+  if (input.includes("crash")) {
+    // "crash and forget": the session is gone from opencode's store too.
+    if (input.includes("forget")) appendFileSync(`${logFile}.lost`, `${sid}\n`);
+    process.exit(1);
+  }
   if (input.includes("slow")) {
     text(sid, "agent_message_chunk", "working");
     await new Promise<void>((r) => waiters.set(sid, r));
@@ -215,7 +220,7 @@ async function handle(m: Msg) {
       return reply(id, { sessionId, configOptions: configOptions(sessionId) });
     }
     case "session/resume":
-      if (!String(params.sessionId).startsWith("ses_fake"))
+      if (!String(params.sessionId).startsWith("ses_fake") || lost().includes(String(params.sessionId)))
         return fail(id, `session not found: ${params.sessionId}`);
       open(params.sessionId);
       return reply(id, { configOptions: configOptions(params.sessionId) });

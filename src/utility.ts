@@ -31,6 +31,8 @@ export function createUtility(ctx: PluginContext<OpencodeConfig>, client: AcpCli
         log: ctx.log,
         disposal: "session/delete",
         blobPath: (id) => ctx.store.blobs.path(id),
+        guard: async () => "side jobs run without tools",
+        onNewId: () => {},
         onClose: () => {},
       });
       try {

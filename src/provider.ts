@@ -94,6 +94,13 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
         id = String(r.sessionId);
         configOptions = r.configOptions;
       }
+      const guard = async (toolCall: Record<string, unknown>) => {
+        const name = String(toolCall.name ?? toolCall.kind ?? "tool");
+        const verdict = await opts.tools.authorize(name, toolCall.rawInput ?? {}, {
+          callId: String(toolCall.toolCallId ?? ""),
+        });
+        return "denied" in verdict ? verdict.denied : undefined;
+      };
       const oc: OpencodeSession = new OpencodeSession({
         client,
         id,
@@ -107,6 +114,9 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
         log: ctx.log,
         disposal: "session/close",
         blobPath: (blobId) => ctx.store.blobs.path(blobId),
+        guard,
+        onNewId: (newId) =>
+          ctx.store.sessions.setProviderState(opts.sessionId, PROVIDER_KEY, { resumeId: newId }),
         onClose: () => {
           sessions.delete(oc);
           tools.revoke(opts.sessionId);
@@ -114,13 +124,6 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
       });
       await oc.configure();
       sessions.add(oc);
-      client.guard(id, async (toolCall) => {
-        const name = String(toolCall.name ?? toolCall.kind ?? "tool");
-        const verdict = await opts.tools.authorize(name, toolCall.rawInput ?? {}, {
-          callId: String(toolCall.toolCallId ?? ""),
-        });
-        return "denied" in verdict ? verdict.denied : undefined;
-      });
       ctx.store.sessions.setProviderState(opts.sessionId, PROVIDER_KEY, { resumeId: id });
       return oc;
     },
