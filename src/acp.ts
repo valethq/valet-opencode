@@ -5,6 +5,8 @@ export type Obj = Record<string, unknown>;
 export type Guard = (toolCall: Obj) => Promise<string | undefined>;
 /** Asks the user through the session turn stream; unresolved when no turn can render the request. */
 export type PermissionAsker = (params: Obj) => Promise<AgentInteractionResponse>;
+/** Answers an `elicitation/create` form request through the session turn stream, as the response's result. */
+export type Elicitor = (params: Obj) => Promise<Obj>;
 type Pending = { resolve(v: Obj): void; reject(e: Error): void };
 type Proc = Bun.Subprocess<"pipe", "pipe", "ignore">;
 
@@ -42,6 +44,7 @@ export class AcpClient {
   private listeners = new Map<string, (update: Obj) => void>();
   private guards = new Map<string, Guard>();
   private askers = new Map<string, PermissionAsker>();
+  private elicitors = new Map<string, Elicitor>();
   private delay = MIN_DELAY;
   private retryAt = 0;
   private startedAt = 0;
@@ -76,6 +79,14 @@ export class AcpClient {
 
   unask(sessionId: string): void {
     this.askers.delete(sessionId);
+  }
+
+  elicitor(sessionId: string, fn: Elicitor): void {
+    this.elicitors.set(sessionId, fn);
+  }
+
+  unelicit(sessionId: string): void {
+    this.elicitors.delete(sessionId);
   }
 
   async request(method: string, params: Obj): Promise<Obj> {
@@ -137,7 +148,11 @@ export class AcpClient {
     void proc.exited.then((code) => this.onExit(proc, code));
     const init = await this.send("initialize", {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        elicitation: { form: {} },
+      },
     });
     const caps = init.agentCapabilities as Obj | undefined;
     this.loadSupported = caps?.loadSession === true;
@@ -235,13 +250,30 @@ export class AcpClient {
 
   private onRequest(id: number | string, method: string, params: Obj): void {
     const reply = (body: Obj) => this.write({ jsonrpc: "2.0", id, ...body });
-    if (method !== "session/request_permission") {
-      reply({ error: { code: -32601, message: `method not found: ${method}` } });
-    } else {
+    if (method === "session/request_permission") {
       this.decide(params).then(
         (outcome) => reply({ result: { outcome } }),
         (error: unknown) => reply({ error: { code: -32603, message: String(error) } }),
       );
+    } else if (method === "elicitation/create") {
+      // Form is the only advertised mode, so anything else is invalid params.
+      if (params.mode !== "form") {
+        reply({
+          error: { code: -32602, message: `elicitation mode is not advertised: ${String(params.mode)}` },
+        });
+        return;
+      }
+      const fn = this.elicitors.get(String(params.sessionId ?? ""));
+      if (!fn) {
+        reply({ result: { action: "cancel" } });
+        return;
+      }
+      fn(params).then(
+        (result) => reply({ result }),
+        (error: unknown) => reply({ error: { code: -32603, message: String(error) } }),
+      );
+    } else {
+      reply({ error: { code: -32601, message: `method not found: ${method}` } });
     }
   }
 

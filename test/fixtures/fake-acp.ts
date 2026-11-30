@@ -55,6 +55,28 @@ async function prompt(id: unknown, p: Msg) {
     await new Promise<void>((r) => waiters.set(sid, r));
     return reply(id, { stopReason: "cancelled", usage });
   }
+  if (input.includes("elicit")) {
+    const rid = reqId++;
+    out({
+      jsonrpc: "2.0",
+      id: rid,
+      method: "elicitation/create",
+      params: {
+        sessionId: sid,
+        toolCallId: "t9",
+        mode: "form",
+        message: "Which runner?",
+        requestedSchema: {
+          type: "object",
+          required: ["runner"],
+          properties: { runner: { type: "string", enum: ["arm64", "x64"] } },
+        },
+      },
+    });
+    const res = await new Promise<Msg>((r) => permWaiters.set(rid, r));
+    text(sid, "agent_message_chunk", `elicitation:${res.result.action}`);
+    return reply(id, { stopReason: "end_turn", usage });
+  }
   if (input.includes("perm")) {
     const rid = reqId++;
     out({
