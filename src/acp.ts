@@ -29,7 +29,11 @@ export function childEnv(base: NodeJS.ProcessEnv, gate: boolean): NodeJS.Process
   const rules = typeof permission === "object" && permission !== null ? (permission as Obj) : {};
   return {
     ...base,
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...inline, permission: { "*": "ask", ...rules } }),
+    // question is the user answering, not a side effect: it asks through elicitation, so the gate must not prompt for it first.
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      ...inline,
+      permission: { "*": "ask", question: "allow", ...rules },
+    }),
   };
 }
 

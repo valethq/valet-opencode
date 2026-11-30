@@ -333,7 +333,7 @@ test("the provider names the opencode logo for UIs", () => {
 test("gating starts opencode with every tool set to ask, keeping any inline rules", () => {
   expect(childEnv({ A: "1" }, false)).toEqual({ A: "1" });
   expect(JSON.parse(childEnv({}, true).OPENCODE_CONFIG_CONTENT as string)).toEqual({
-    permission: { "*": "ask" },
+    permission: { "*": "ask", question: "allow" },
   });
   const kept = childEnv(
     { OPENCODE_CONFIG_CONTENT: JSON.stringify({ model: "x/y", permission: { bash: "deny" } }) },
@@ -341,7 +341,7 @@ test("gating starts opencode with every tool set to ask, keeping any inline rule
   );
   expect(JSON.parse(kept.OPENCODE_CONFIG_CONTENT as string)).toEqual({
     model: "x/y",
-    permission: { "*": "ask", bash: "deny" },
+    permission: { "*": "ask", question: "allow", bash: "deny" },
   });
   expect(childEnv({ OPENCODE_CONFIG_CONTENT: "{broken" }, true).OPENCODE_CONFIG_CONTENT).toContain(
     '"*":"ask"',
