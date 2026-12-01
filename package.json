@@ -10,7 +10,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@valethq/sdk": "0.6.0"
+    "@valethq/sdk": "file:../valet-core/packages/sdk"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.7",

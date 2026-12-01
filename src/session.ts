@@ -10,6 +10,7 @@ import type {
 import type { AcpClient, Guard } from "./acp";
 import { currentValue, effortValue, optionValues, resolveModel } from "./models";
 import { drainState, mapStop, mapUpdate, newUpdateState } from "./events";
+import { parseQuestionSchema, validAnswers } from "./question-schema";
 
 export interface SessionInit {
   client: AcpClient;
@@ -46,7 +47,7 @@ export class OpencodeSession implements AgentSession {
   private effort?: string;
   private active?: {
     push(event: AgentEvent): void;
-    asks: Set<(response: AgentInteractionResponse) => void>;
+    asks: Set<() => void>;
   };
 
   constructor(private init: SessionInit) {
@@ -131,8 +132,8 @@ export class OpencodeSession implements AgentSession {
       this.init.onNewId(this.init.id);
       this.fresh = true;
     }
-    this.generation = client.generation;
     await this.configure();
+    this.generation = client.generation;
   }
 
   async setModel(model: string, options: ModelOptions): Promise<void> {
@@ -149,10 +150,9 @@ export class OpencodeSession implements AgentSession {
       await this.init.client.release(this.init.id, this.init.disposal);
   }
 
-  private askPermission(params: Record<string, unknown>): Promise<AgentInteractionResponse> {
+  private askPermission(params: Record<string, unknown>): Promise<AgentInteractionResponse | undefined> {
     const active = this.active;
-    const denied: AgentInteractionResponse = { type: "option", optionId: "deny" };
-    if (!active) return Promise.resolve(denied);
+    if (!active) return Promise.resolve(undefined);
     const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
     const title = String(toolCall.title ?? toolCall.name ?? toolCall.kind ?? "Tool call");
     const rawOptions = Array.isArray(params.options) ? (params.options as Record<string, unknown>[]) : [];
@@ -173,12 +173,13 @@ export class OpencodeSession implements AgentSession {
             : {}),
       };
     });
-    return new Promise<AgentInteractionResponse>((resolve) => {
-      const respond = (response: AgentInteractionResponse) => {
-        if (!active.asks.delete(respond)) return;
+    return new Promise<AgentInteractionResponse | undefined>((resolve) => {
+      const respond = (response: AgentInteractionResponse | undefined) => {
+        if (!active.asks.delete(cancel)) return;
         resolve(response);
       };
-      active.asks.add(respond);
+      const cancel = () => respond(undefined);
+      active.asks.add(cancel);
       active.push({
         type: "interaction",
         request: {
@@ -190,6 +191,7 @@ export class OpencodeSession implements AgentSession {
           ...(options.length ? { options } : {}),
         },
         respond,
+        cancel,
       });
     });
   }
@@ -199,18 +201,19 @@ export class OpencodeSession implements AgentSession {
     const cancel: Record<string, unknown> = { action: "cancel" };
     const active = this.active;
     if (!active) return Promise.resolve(cancel);
-    const schema = params.requestedSchema;
-    if (typeof schema !== "object" || schema === null || Array.isArray(schema))
-      return Promise.resolve(cancel);
+    const schema = parseQuestionSchema(params.requestedSchema);
+    if (!schema) return Promise.resolve(cancel);
     const title = String(params.message ?? "Input requested");
     return new Promise<Record<string, unknown>>((resolve) => {
       const respond = (response: AgentInteractionResponse) => {
-        if (!active.asks.delete(respond)) return;
+        if (response.type === "values" && !validAnswers(schema, response.values)) return;
+        if (!active.asks.delete(abort)) return;
         if (response.type === "values") resolve({ action: "accept", content: response.values });
         else if (response.type === "option" && response.optionId === "deny") resolve({ action: "decline" });
         else resolve(cancel);
       };
-      active.asks.add(respond);
+      const abort = () => respond({ type: "option", optionId: "cancel" });
+      active.asks.add(abort);
       active.push({
         type: "interaction",
         request: {
@@ -218,11 +221,15 @@ export class OpencodeSession implements AgentSession {
           title,
           summary: title,
           ...(params.toolCallId !== undefined && { callId: String(params.toolCallId) }),
-          detail: params,
-          inputSchema: schema as Record<string, unknown>,
-          options: [{ id: "deny", label: "Decline", tone: "deny" }],
+          inputSchema: { ...schema },
+          options: [
+            { id: "deny", label: "Skip", tone: "deny" },
+            { id: "cancel", label: "Cancel" },
+          ],
         },
         respond,
+        validateResponse: (response) => response.type !== "values" || validAnswers(schema, response.values),
+        cancel: abort,
       });
     });
   }
@@ -252,17 +259,26 @@ export class OpencodeSession implements AgentSession {
   ): AsyncIterable<AgentEvent> {
     let blocks: Block[];
     try {
+      if (signal.aborted) {
+        yield { type: "finish", reason: "cancelled" };
+        return;
+      }
       if (input.preamble) this.preamble = input.preamble;
       await this.ready();
       const fresh = this.fresh;
-      const content = fresh && input.reseed ? await input.reseed() : input.content;
-      const preamble = input.preamble ?? (fresh ? this.preamble : undefined);
-      this.fresh = false;
+      const reseed = fresh ? input.reseed : undefined;
+      const content = reseed ? await reseed() : input.content;
+      const preamble = reseed ? undefined : (input.preamble ?? (fresh ? this.preamble : undefined));
       blocks = await this.promptBlocks({ content, ...(preamble ? { preamble } : {}) });
     } catch (e) {
       yield { type: "finish", reason: "error", error: (e as Error).message };
       return;
     }
+    if (signal.aborted) {
+      yield { type: "finish", reason: "cancelled" };
+      return;
+    }
+    this.fresh = false;
     yield* this.turn(blocks, signal);
   }
 
@@ -290,12 +306,16 @@ export class OpencodeSession implements AgentSession {
       queue.push(e);
       wake?.();
     };
-    const asks = new Set<(response: AgentInteractionResponse) => void>();
+    const asks = new Set<() => void>();
     this.active = { push, asks };
     client.listen(id, (u) => {
       for (const e of mapUpdate(u, state)) push(e);
     });
-    const cancel = () => client.notify("session/cancel", { sessionId: id });
+    const cancel = () => {
+      if (this.active?.asks === asks) this.active = undefined;
+      client.notify("session/cancel", { sessionId: id });
+      for (const cancelAsk of asks) cancelAsk();
+    };
     signal.addEventListener("abort", cancel);
     client
       .request("session/prompt", { sessionId: id, prompt: blocks })
@@ -309,7 +329,11 @@ export class OpencodeSession implements AgentSession {
             outputTokens: usage.outputTokens,
           });
           for (const e of drainState(state)) push(e);
-          push({ type: "finish", ...mapStop(r.stopReason) });
+          push(
+            signal.aborted
+              ? { type: "finish", reason: "cancelled" }
+              : { type: "finish", ...mapStop(r.stopReason) },
+          );
         },
         (e: Error) => {
           for (const ev of drainState(state)) push(ev);
@@ -333,8 +357,7 @@ export class OpencodeSession implements AgentSession {
       signal.removeEventListener("abort", cancel);
       client.unlisten(id);
       if (this.active?.asks === asks) this.active = undefined;
-      for (const respond of asks) respond({ type: "option", optionId: "deny" });
-      asks.clear();
+      for (const cancelAsk of asks) cancelAsk();
     }
   }
 }

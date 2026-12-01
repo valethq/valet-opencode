@@ -8,6 +8,7 @@ import {
 import { AcpClient } from "./acp";
 import { type OpencodeConfig, spawnCommand } from "./config";
 import { modelLister, optionList } from "./models";
+import { sessionProject } from "./session-project";
 import { OpencodeSession } from "./session";
 import { agent, gateTools } from "./settings";
 import { createUtility } from "./utility";
@@ -64,7 +65,8 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
     return optionList(r.configOptions, "model");
   };
 
-  const provider: AgentProvider = {
+  const provider: AgentProvider & { supportsRunnerWorktree: true } = {
+    supportsRunnerWorktree: true,
     kind: "agent",
     id: PROVIDER_KEY,
     label: "OpenCode",
@@ -73,7 +75,7 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
     utility: createUtility(ctx, client),
     async open(opts): Promise<AgentSession> {
       const session = ctx.store.sessions.get(opts.sessionId);
-      const project = session && ctx.store.projects.get(session.projectId);
+      const project = session && sessionProject(ctx, session);
       const cwd = project?.workspaceDir ?? opts.cwd;
       await client.ensure();
       const mcpServers = [
@@ -116,15 +118,29 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
         blobPath: (blobId) => ctx.store.blobs.path(blobId),
         guard,
         onNewId: (newId) =>
-          ctx.store.sessions.setProviderState(opts.sessionId, PROVIDER_KEY, { resumeId: newId }),
+          ctx.store.sessions.setProviderState(opts.sessionId, PROVIDER_KEY, {
+            resumeId: newId,
+            cwd,
+            seeded: false,
+          }),
         onClose: () => {
           sessions.delete(oc);
           tools.revoke(opts.sessionId);
         },
       });
-      await oc.configure();
+      try {
+        await oc.configure();
+      } catch (error) {
+        await oc.close();
+        throw error;
+      }
       sessions.add(oc);
-      ctx.store.sessions.setProviderState(opts.sessionId, PROVIDER_KEY, { resumeId: id });
+      if (id !== opts.resumeId)
+        ctx.store.sessions.setProviderState(opts.sessionId, PROVIDER_KEY, {
+          resumeId: id,
+          cwd,
+          seeded: false,
+        });
       return oc;
     },
   };

@@ -4,7 +4,7 @@ export type Obj = Record<string, unknown>;
 /** Returns a denial reason to refuse a permission request, or undefined to let the normal rules decide. */
 export type Guard = (toolCall: Obj) => Promise<string | undefined>;
 /** Asks the user through the session turn stream; unresolved when no turn can render the request. */
-export type PermissionAsker = (params: Obj) => Promise<AgentInteractionResponse>;
+export type PermissionAsker = (params: Obj) => Promise<AgentInteractionResponse | undefined>;
 /** Answers an `elicitation/create` form request through the session turn stream, as the response's result. */
 export type Elicitor = (params: Obj) => Promise<Obj>;
 type Pending = { resolve(v: Obj): void; reject(e: Error): void };
@@ -26,13 +26,18 @@ export function childEnv(base: NodeJS.ProcessEnv, gate: boolean): NodeJS.Process
     inline = JSON.parse(base.OPENCODE_CONFIG_CONTENT ?? "{}") as Obj;
   } catch {}
   const permission = inline.permission;
-  const rules = typeof permission === "object" && permission !== null ? (permission as Obj) : {};
+  const rules =
+    permission === "allow" || permission === "ask" || permission === "deny"
+      ? { "*": permission }
+      : typeof permission === "object" && permission !== null
+        ? (permission as Obj)
+        : {};
   return {
     ...base,
     // question is the user answering, not a side effect: it asks through elicitation, so the gate must not prompt for it first.
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       ...inline,
-      permission: { "*": "ask", question: "allow", ...rules },
+      permission: { "*": "ask", question: "allow", subagent: "deny", ...rules },
     }),
   };
 }
@@ -112,7 +117,12 @@ export class AcpClient {
   }
 
   notify(method: string, params: Obj): void {
-    this.write({ jsonrpc: "2.0", method, params });
+    if (!this.proc) return;
+    try {
+      this.write({ jsonrpc: "2.0", method, params });
+    } catch (error) {
+      this.opts.log.warn("opencode acp notification failed", { method, error: String(error) });
+    }
   }
 
   dispose(): void {
@@ -133,6 +143,7 @@ export class AcpClient {
   private async boot(): Promise<void> {
     const wait = this.retryAt - Date.now();
     if (wait > 0) await Bun.sleep(wait);
+    if (this.disposed) throw new Error("valet-opencode disposed");
     let proc: Proc;
     try {
       proc = Bun.spawn(this.opts.command, {
@@ -215,7 +226,7 @@ export class AcpClient {
         for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
           const line = buf.slice(0, i).trim();
           buf = buf.slice(i + 1);
-          if (line) this.dispatch(line);
+          if (line && this.proc === proc && !this.disposed) this.dispatch(line);
         }
       }
     } catch (e) {
@@ -253,7 +264,15 @@ export class AcpClient {
   }
 
   private onRequest(id: number | string, method: string, params: Obj): void {
-    const reply = (body: Obj) => this.write({ jsonrpc: "2.0", id, ...body });
+    const proc = this.proc;
+    const reply = (body: Obj) => {
+      if (this.proc !== proc || this.disposed) return;
+      try {
+        this.write({ jsonrpc: "2.0", id, ...body });
+      } catch (error) {
+        this.opts.log.warn("opencode acp reply failed", { error: String(error) });
+      }
+    };
     if (method === "session/request_permission") {
       this.decide(params).then(
         (outcome) => reply({ result: { outcome } }),

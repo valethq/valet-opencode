@@ -4,9 +4,12 @@
 
 A [valet](https://github.com/valethq/valet-core) plugin. Imports `@valethq/sdk` only. It uses whatever providers and models `opencode` already has (`opencode auth login`, `~/.config/opencode/opencode.json`), so there is no API key in valet.
 
+For local development, check out the matching SDK source in the sibling `valet-core` directory and run `bun install --frozen-lockfile`. [Valet Core source](https://github.com/pyhuee/valet-core/tree/3f6f15d0ecf1dbbc6b7a052c8988e74db095a27c)
+
 ## How it works
 
-- One long-lived `opencode acp` child serves every session. `open()` creates a session (`session/new`) or reattaches one (`session/resume`, which does not replay history); the remote id is stored as `resumeId`. A resume that fails reseeds with a fresh session so the caller sends the preamble. If a restarted child can no longer resume the session, a fresh session replaces it, its id is stored, and the next turn sends valet's `reseed` content with the cached preamble.
+- One long-lived `opencode acp` child serves every session. `open()` creates a session (`session/new`) or reattaches one (`session/resume`), and the remote id is stored as `resumeId`. If a restarted child loses the remote session, a fresh session replaces it and receives Valet's current preamble, bounded history and current message through `reseed`.
+- OpenCode permissions and ACP questions appear as Valet interactions. A user with session write access can answer the form, skip it, or cancel it. Cancelling a run closes its pending requests.
 - Models are ACP's `model` option, listed as `provider/model`. Effort is the separate `effort` option, which opencode offers only for models with variants. Valet's unset effort maps to opencode's `default`. `listModels` merges ACP's list with `opencode api GET /api/model` for display names, context windows and image support, and falls back to defaults when that call fails.
 - Abort calls `session/cancel`; the child stays up for the next turn. `compact()` sends `/compact`; opencode reports it as a `session_info_update` marker.
 - Subagent (child session) updates are dropped from the reply text. Their tool calls still show.

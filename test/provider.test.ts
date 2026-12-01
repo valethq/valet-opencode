@@ -38,7 +38,7 @@ const stop = () => new AbortController().signal;
 test("open, prompt maps events, setModel", async () => {
   const { open, state, logFile } = setup();
   const s = await open({ model: "cpa/kimi-k3", effort: "high" });
-  expect(state["s1:opencode"]).toEqual({ resumeId: s.resumeId });
+  expect(state["s1:opencode"]).toEqual({ resumeId: s.resumeId, cwd: "/tmp", seeded: false });
   const events = await collect(s.prompt(input("ping"), stop()));
   expect(events.map((e) => e.type)).toEqual([
     "reasoning-delta",
@@ -89,7 +89,8 @@ test("open, prompt maps events, setModel", async () => {
     ["effort", "medium"],
     ["effort", "default"],
   ]);
-  await expect(s.setModel?.("nope", {})).rejects.toThrow('model "nope" is not available in opencode acp');
+  const modelError = await s.setModel?.("nope", {}).catch((e: Error) => e.message);
+  expect(modelError).toBe('model "nope" is not available in opencode acp');
   await s.close();
 });
 
@@ -184,11 +185,11 @@ test("a session lost with its child is replaced, stored, and the next turn sends
   await collect(s.prompt({ ...input("ping"), preamble: "persona" }, stop()));
   const crashed = await collect(s.prompt(input("crash and forget"), stop()));
   expect(crashed.at(-1)).toMatchObject({ type: "finish", reason: "error" });
-  const reseed = async () => input("ping, with history").content;
+  const reseed = async () => [...input("persona").content, ...input("ping, with history").content];
   const events = await collect(s.prompt({ ...input("hello"), reseed }, stop()));
   expect(events.at(-1)).toEqual({ type: "finish", reason: "stop" });
   expect(s.resumeId).not.toBe(before);
-  expect(state["s1:opencode"]).toEqual({ resumeId: s.resumeId });
+  expect(state["s1:opencode"]).toEqual({ resumeId: s.resumeId, cwd: "/tmp", seeded: false });
   const prompts = calls(logFile).filter((x) => x.method === "session/prompt");
   expect(((prompts.at(-1)?.params.prompt ?? []) as { text: string }[]).map((b) => b.text)).toEqual([
     "persona",
@@ -273,9 +274,10 @@ test("rpc errors carry data", async () => {
   });
   disposers.push(async () => client.dispose());
   const { sessionId } = await client.request("session/new", { cwd: "/tmp", mcpServers: [] });
-  await expect(
-    client.request("session/set_config_option", { sessionId, configId: "model", value: "x" }),
-  ).rejects.toThrow("Invalid params: model not found: x");
+  const message = await client
+    .request("session/set_config_option", { sessionId, configId: "model", value: "x" })
+    .catch((e: Error) => e.message);
+  expect(message).toBe("Invalid params: model not found: x");
 });
 
 test("spawn settings are refused before the save", async () => {
@@ -352,7 +354,7 @@ test("the provider names the opencode logo for UIs", () => {
 test("gating starts opencode with every tool set to ask, keeping any inline rules", () => {
   expect(childEnv({ A: "1" }, false)).toEqual({ A: "1" });
   expect(JSON.parse(childEnv({}, true).OPENCODE_CONFIG_CONTENT as string)).toEqual({
-    permission: { "*": "ask", question: "allow" },
+    permission: { "*": "ask", question: "allow", subagent: "deny" },
   });
   const kept = childEnv(
     { OPENCODE_CONFIG_CONTENT: JSON.stringify({ model: "x/y", permission: { bash: "deny" } }) },
@@ -360,7 +362,7 @@ test("gating starts opencode with every tool set to ask, keeping any inline rule
   );
   expect(JSON.parse(kept.OPENCODE_CONFIG_CONTENT as string)).toEqual({
     model: "x/y",
-    permission: { "*": "ask", question: "allow", bash: "deny" },
+    permission: { "*": "ask", question: "allow", subagent: "deny", bash: "deny" },
   });
   expect(childEnv({ OPENCODE_CONFIG_CONTENT: "{broken" }, true).OPENCODE_CONFIG_CONTENT).toContain(
     '"*":"ask"',
@@ -372,7 +374,10 @@ test("elicitation/create becomes an input interaction and accept carries the for
   const s = await open();
   const events: import("@valethq/sdk").AgentEvent[] = [];
   for await (const e of s.prompt(input("elicit"), stop())) {
-    if (e.type === "interaction") void e.respond({ type: "values", values: { runner: "arm64" } });
+    if (e.type === "interaction") {
+      expect(e.validateResponse?.({ type: "values", values: { runner: "mips" } })).toBe(false);
+      void e.respond({ type: "values", values: { runner: "arm64" } });
+    }
     events.push(e);
   }
   const ix = events.find((e) => e.type === "interaction");
@@ -382,7 +387,10 @@ test("elicitation/create becomes an input interaction and accept carries the for
     title: "Which runner?",
     callId: "t9",
     inputSchema: { type: "object" },
-    options: [{ id: "deny", label: "Decline", tone: "deny" }],
+    options: [
+      { id: "deny", label: "Skip", tone: "deny" },
+      { id: "cancel", label: "Cancel" },
+    ],
   });
   expect(events.some((e) => e.type === "text-delta" && e.text === "elicitation:accept")).toBe(true);
 });
@@ -396,4 +404,21 @@ test("a declined elicitation answers decline", async () => {
     events.push(e);
   }
   expect(events.some((e) => e.type === "text-delta" && e.text === "elicitation:decline")).toBe(true);
+});
+
+test("aborting a turn cancels its pending ACP form", async () => {
+  const { open, logFile } = setup();
+  const session = await open();
+  const controller = new AbortController();
+  const events: import("@valethq/sdk").AgentEvent[] = [];
+  for await (const event of session.prompt(input("elicit"), controller.signal)) {
+    if (event.type === "interaction") controller.abort();
+    events.push(event);
+  }
+  expect(events.at(-1)).toEqual({ type: "finish", reason: "cancelled" });
+  expect(events).toContainEqual({ type: "text-delta", text: "elicitation:cancel" });
+  expect(calls(logFile)).toContainEqual({
+    method: "session/cancel",
+    params: { sessionId: session.resumeId },
+  });
 });
