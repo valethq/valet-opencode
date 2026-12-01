@@ -28,6 +28,7 @@ const serverName = (sessionId: string) => `valet-${sessionId}`;
 
 export function createProvider(ctx: PluginContext<OpencodeConfig>): {
   provider: AgentProvider;
+  reloadModels(): Promise<void>;
   dispose(): void;
 } {
   const cfg = () => ctx.config ?? {};
@@ -38,17 +39,11 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
     log: ctx.log,
   });
   const spawned = (c: OpencodeConfig) => JSON.stringify([c.command, c.denyKinds, c.gateTools]);
-  const spawnDrift = "command, denyKinds and gateTools can't change while valet runs";
-  // The ACP client is spawned once: refuse a save that changes how (the pre-save veto, so applied config never
-  // drifts from what is running). The config file plus a restart still changes them.
-  ctx.onConfigCheck((next, prev) => {
-    if (spawned(next) !== spawned(prev))
-      throw new Error(`${spawnDrift}: set them in the config file and restart`);
-  });
-  // spec-gap: file reloads skip onConfigCheck; throwing here keeps applied config on what is running and
-  // flags restartRequired. Everything else is read from ctx.config when it is used.
   ctx.onConfigChange((next, prev) => {
-    if (spawned(next) !== spawned(prev)) throw new Error(`${spawnDrift}: restart valet to apply them`);
+    if (spawned(next) !== spawned(prev))
+      throw new Error(
+        "Restart Valet to apply changes to the OpenCode command, denied tool kinds, and tool gating.",
+      );
   });
   const sessions = new Set<OpencodeSession>();
   const tools = toolEndpoint(ctx.http, {
@@ -56,20 +51,21 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
     version: ctx.plugin.version,
     readBlob: (blobId) => Bun.file(ctx.store.blobs.path(blobId)).bytes(),
   });
-  const acpModels = async () => {
+  const acpModels = async (force: boolean) => {
     const live = [...sessions].map((s) => optionList(s.options, "model")).find((v) => v.length);
-    if (live) return live;
+    if (!force && live) return live;
     const r = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
     await client.release(String(r.sessionId), "session/delete");
     return optionList(r.configOptions, "model");
   };
 
+  const listModels = modelLister(acpModels);
   const provider: AgentProvider = {
     kind: "agent",
     id: PROVIDER_KEY,
     label: "OpenCode",
     icon: "opencode",
-    listModels: modelLister(acpModels),
+    listModels,
     utility: createUtility(ctx, client),
     async open(opts): Promise<AgentSession> {
       const session = ctx.store.sessions.get(opts.sessionId);
@@ -128,5 +124,11 @@ export function createProvider(ctx: PluginContext<OpencodeConfig>): {
       return oc;
     },
   };
-  return { provider, dispose: () => client.dispose() };
+  return {
+    provider,
+    async reloadModels() {
+      await listModels(true);
+    },
+    dispose: () => client.dispose(),
+  };
 }

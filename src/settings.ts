@@ -19,7 +19,11 @@ export function utilityModel(ctx: Ctx): { model: string; effort?: Effort } | und
 }
 
 /** settings@2: model and effort pickers for the Utility model setting. */
-export function registerSettings(ctx: Ctx, listModels: () => Promise<ModelInfo[]>): void {
+export function registerSettings(
+  ctx: Ctx,
+  listModels: () => Promise<ModelInfo[]>,
+  reloadModels: () => Promise<void>,
+): void {
   ctx.scopes.define({ name: "settings", version: 2, cardinality: "many" });
   ctx.scopes.provide("settings", {
     options: {
@@ -28,5 +32,18 @@ export function registerSettings(ctx: Ctx, listModels: () => Promise<ModelInfo[]
       efforts: async ({ model }): Promise<Option[]> =>
         ((await listModels()).find((m) => m.id === model)?.efforts ?? []).map((e) => ({ value: e })),
     },
+    views: {
+      async auth() {
+        try {
+          const models = await listModels();
+          const providers = new Set(models.map(({ id }) => id.split("/")[0]));
+          if (providers.size === 0) return { text: "OpenCode reported no model providers", tone: "warning" };
+          return { text: `Available providers: ${[...providers].sort().join(", ")}`, tone: "normal" };
+        } catch {
+          return { text: "Could not read OpenCode's model providers", tone: "warning" };
+        }
+      },
+    },
+    actions: { reloadModels },
   });
 }

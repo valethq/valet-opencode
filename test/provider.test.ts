@@ -278,13 +278,13 @@ test("rpc errors carry data", async () => {
   ).rejects.toThrow("Invalid params: model not found: x");
 });
 
-test("spawn settings are refused before the save", async () => {
+test("spawn settings require a restart", async () => {
   const { cfg, ctx, reconfigure } = setup();
   await reconfigure({ ...cfg, agent: "plan" });
   await expect(reconfigure({ ...cfg, agent: "plan", denyKinds: ["execute"] })).rejects.toThrow(
-    "set them in the config file and restart",
+    "Restart Valet",
   );
-  await expect(reconfigure({ ...cfg, gateTools: false })).rejects.toThrow("set them in the config file");
+  await expect(reconfigure({ ...cfg, gateTools: false })).rejects.toThrow("Restart Valet");
   expect(ctx.config.denyKinds).toEqual(cfg.denyKinds);
   await reconfigure({ ...cfg, agent: "build" });
   expect(ctx.config.agent).toBe("build");

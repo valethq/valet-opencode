@@ -14,6 +14,12 @@
         "icon": "opencode",
         "subsections": [
           {
+            "id": "account",
+            "label": "Account",
+            "order": -2,
+            "items": [{ "type": "badge", "from": "auth" }]
+          },
+          {
             "id": "behaviour",
             "label": "Behaviour",
             "items": [
@@ -25,7 +31,39 @@
                   "type": "string",
                   "placeholder": "build"
                 }
+              }
+            ]
+          },
+          {
+            "id": "tools",
+            "label": "Tools",
+            "items": [
+              {
+                "id": "gateTools",
+                "label": "Gate tools through valet",
+                "summary": "Starts opencode with every tool set to ask, so valet's tool.call gate decides each call. Needs a valet restart.",
+                "input": {
+                  "type": "bool",
+                  "default": true
+                },
+                "apply": "restart"
               },
+              {
+                "id": "denyKinds",
+                "label": "Denied ACP kinds",
+                "summary": "ACP tool kinds opencode may never run when it asks permission, e.g. execute. Needs a valet restart.",
+                "input": {
+                  "type": "tags"
+                },
+                "advanced": true,
+                "apply": "restart"
+              }
+            ]
+          },
+          {
+            "id": "models",
+            "label": "Models",
+            "items": [
               {
                 "id": "utilityModel",
                 "label": "Utility model",
@@ -61,33 +99,8 @@
                     }
                   ]
                 }
-              }
-            ]
-          },
-          {
-            "id": "tools",
-            "label": "Tools",
-            "items": [
-              {
-                "id": "gateTools",
-                "label": "Gate tools through valet",
-                "summary": "Starts opencode with every tool set to ask, so valet's tool.call gate decides each call. Needs a valet restart.",
-                "input": {
-                  "type": "bool",
-                  "default": true
-                },
-                "apply": "restart"
               },
-              {
-                "id": "denyKinds",
-                "label": "Denied ACP kinds",
-                "summary": "ACP tool kinds opencode may never run when it asks permission, e.g. execute. Needs a valet restart.",
-                "input": {
-                  "type": "tags"
-                },
-                "advanced": true,
-                "apply": "restart"
-              }
+              { "type": "action", "text": "Reload models", "action": "reloadModels" }
             ]
           },
           {

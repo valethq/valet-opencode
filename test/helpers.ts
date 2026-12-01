@@ -86,8 +86,8 @@ export function fakeCtx(config: OpencodeConfig, blobs: Record<string, string> = 
     reconfigure: async (next: OpencodeConfig) => {
       const prev = current;
       for (const fn of checks) await fn(next, prev);
-      current = next;
       for (const fn of listeners) await fn(next, prev);
+      current = next;
     },
     dispose: async () => {
       for (const d of disposers.reverse()) await d();

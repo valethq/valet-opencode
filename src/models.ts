@@ -53,13 +53,13 @@ export function effortValue(options: ModelOptions, available: string[]): string 
 }
 
 export function modelLister(
-  acpModels: () => Promise<{ value: string; name?: string }[]>,
+  acpModels: (force: boolean) => Promise<{ value: string; name?: string }[]>,
   catalog: () => Promise<Map<string, CatalogEntry>> = runCatalog,
 ) {
   let cache: { at: number; models: ModelInfo[] } | undefined;
-  return async (): Promise<ModelInfo[]> => {
-    if (cache && Date.now() - cache.at < TTL_MS) return cache.models;
-    const [models, entries] = await Promise.all([acpModels(), catalog()]);
+  return async (force = false): Promise<ModelInfo[]> => {
+    if (!force && cache && Date.now() - cache.at < TTL_MS) return cache.models;
+    const [models, entries] = await Promise.all([acpModels(force), catalog()]);
     const out = models.map((m) => toModelInfo(m.value, m.name, entries.get(m.value)));
     if (out.length) cache = { at: Date.now(), models: out };
     return out;
